@@ -75,7 +75,7 @@ namespace TryMudBlazor.Client.Components
             }
         }
 
-        private async Task OnClose()
+        private async void OnClose()
         {
             Loading = false;
             SnippetLink = string.Empty;

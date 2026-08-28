@@ -1,5 +1,6 @@
 namespace Try.Core
 {
+    using System;
     using System.Collections.Generic;
     using System.Linq;
     using Microsoft.AspNetCore.Razor.Language;
@@ -8,15 +9,15 @@ namespace Try.Core
     {
         public override IEnumerable<RazorProjectItem> EnumerateItems(string basePath)
         {
-            NormalizeAndEnsureValidPath(basePath);
+            this.NormalizeAndEnsureValidPath(basePath);
             return Enumerable.Empty<RazorProjectItem>();
         }
 
-        public override RazorProjectItem GetItem(string path) => GetItem(path, fileKind: null);
+        public override RazorProjectItem GetItem(string path) => this.GetItem(path, fileKind: null);
 
         public override RazorProjectItem GetItem(string path, string fileKind)
         {
-            NormalizeAndEnsureValidPath(path);
+            this.NormalizeAndEnsureValidPath(path);
             return new NotFoundProjectItem(string.Empty, path);
         }
     }

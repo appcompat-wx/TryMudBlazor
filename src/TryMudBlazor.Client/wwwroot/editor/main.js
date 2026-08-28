@@ -70,16 +70,6 @@ function throttle(func, timeFrame, id) {
     }
 }
 
-// Listen for hot-reload signals when running inside the preview iframe
-if (window.frameElement) {
-    window.addEventListener('message', function (e) {
-        if (e.origin !== window.location.origin) return;
-        if (e.data?.type === 'hotReload' && window._hotReloadRef) {
-            window._hotReloadRef.invokeMethodAsync('HotReload');
-        }
-    });
-}
-
 window.Try = {
     initialize: function (dotNetInstance) {
         _dotNetInstance = dotNetInstance;
@@ -111,18 +101,7 @@ window.Try = {
     dispose: function () {
         _dotNetInstance = null;
         window.removeEventListener('keydown', onKeyDown);
-    },
-    registerHotReload: function (dotNetRef) {
-        window._hotReloadRef = dotNetRef;
-        window._hotReloadReady = true;
-    },
-    unregisterHotReload: function () {
-        window._hotReloadRef = null;
-        window._hotReloadReady = false;
-    },
-    requestFullReload: function (src) {
-        window.parent.Try.reloadIframe('user-page-window', src);
-    },
+    }
 }
 
 window.Try.Editor = window.Try.Editor || (function () {
@@ -199,49 +178,52 @@ window.Try.Editor = window.Try.Editor || (function () {
 
 window.Try.CodeExecution = window.Try.CodeExecution || (function () {
     const UNEXPECTED_ERROR_MESSAGE = 'An unexpected error has occurred. Please try again later or contact the team.';
-    const USER_COMPONENTS_DLL_STORAGE_KEY = 'TryMudBlazor.UserComponentsDllBase64';
+
+    function putInCacheStorage(cache, fileName, fileBytes, contentType) {
+        const cachedResponse = new Response(
+            new Blob([fileBytes]),
+            {
+                headers: {
+                    'Content-Type': contentType || 'application/octet-stream',
+                    'Content-Length': fileBytes.length.toString()
+                }
+            });
+
+        return cache.put(fileName, cachedResponse);
+    }
+
+    function convertBase64StringToBytes(base64String) {
+        const binaryString = window.atob(base64String);
+
+        const bytesCount = binaryString.length;
+        const bytes = new Uint8Array(bytesCount);
+        for (let i = 0; i < bytesCount; i++) {
+            bytes[i] = binaryString.charCodeAt(i);
+        }
+
+        return bytes;
+    }
 
     return {
-        hotReloadIframe: function (id, fallbackSrc) {
-            const iFrame = document.getElementById(id);
-            if (!iFrame) return;
-
-            const iframeWindow = iFrame.contentWindow;
-            if (iframeWindow && iframeWindow._hotReloadReady) {
-                // Iframe is live — signal it to hot-reload from sessionStorage
-                iframeWindow.postMessage({ type: 'hotReload' }, window.location.origin);
-            } else {
-                // Iframe not yet ready (first run) — fall back to full navigation
-                Try.reloadIframe(id, fallbackSrc);
-            }
-        },
-        clearUserComponentsDll: function () {
-            window.sessionStorage.removeItem(USER_COMPONENTS_DLL_STORAGE_KEY);
-        },
-        updateUserComponentsDll: function (dllData) {
-            if (!dllData) return;
-
-            // .NET byte[] arrives as a Uint8Array via the runtime's byte-array interop optimization.
-            // A plain string means the caller passed a pre-encoded base64 constant (e.g. DefaultUserComponentsAssemblyBytes).
-            let dllBase64;
-            if (typeof dllData === 'string') {
-                dllBase64 = dllData;
-            } else {
-                // Uint8Array → base64, processed in chunks to avoid call-stack overflow on large arrays.
-                let binary = '';
-                const chunk = 8192;
-                for (let i = 0; i < dllData.length; i += chunk) {
-                    binary += String.fromCharCode(...dllData.subarray(i, i + chunk));
-                }
-                dllBase64 = btoa(binary);
+        updateUserComponentsDll: async function (fileContent) {
+            if (!fileContent) {
+                return;
             }
 
-            try {
-                window.sessionStorage.setItem(USER_COMPONENTS_DLL_STORAGE_KEY, dllBase64);
-            } catch (error) {
-                console.error('Failed to store compiled user components DLL', error);
+            const cache = await caches.open('dotnet-resources-/');
+
+            const cacheKeys = await cache.keys();
+            const userComponentsDllCacheKey = cacheKeys.find(x => x.url.indexOf('Try.UserComponents.dll') > -1);
+            if (!userComponentsDllCacheKey || !userComponentsDllCacheKey.url) {
                 alert(UNEXPECTED_ERROR_MESSAGE);
+                return;
             }
+
+            const dllPath = userComponentsDllCacheKey.url.substr(window.location.origin.length);
+            fileContent = typeof fileContent === 'number' ? BINDING.conv_string(fileContent) : fileContent // tranfering raw pointer to the memory of the mono string
+            const dllBytes = typeof fileContent === 'string' ? convertBase64StringToBytes(fileContent) : fileContent;
+
+            await putInCacheStorage(cache, dllPath, dllBytes);
         }
     };
 }());

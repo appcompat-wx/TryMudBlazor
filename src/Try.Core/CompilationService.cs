@@ -1,14 +1,13 @@
 ﻿namespace Try.Core
 {
     using System;
+    using System.Collections.Concurrent;
     using System.Collections.Generic;
-    using System.Collections.Immutable;
     using System.ComponentModel.DataAnnotations;
     using System.IO;
     using System.Linq;
     using System.Net.Http;
     using System.Net.Http.Json;
-    using System.Reflection.Metadata;
     using System.Runtime;
     using System.Text;
     using System.Threading.Tasks;
@@ -19,45 +18,43 @@
     using Microsoft.CodeAnalysis.CSharp;
     using Microsoft.CodeAnalysis.Razor;
     using Microsoft.JSInterop;
+    using Try;
 
     public class CompilationService
     {
         public const string DefaultRootNamespace = $"{nameof(Try)}.{nameof(UserComponents)}";
 
         private const string WorkingDirectory = "/TryMudBlazor/";
-        private static readonly string[] DefaultImports =
-        [
-            "@using System.ComponentModel.DataAnnotations",
-            "@using System.Linq",
-            "@using System.Net.Http",
-            "@using System.Net.Http.Json",
-            "@using Microsoft.AspNetCore.Components.Forms",
-            "@using Microsoft.AspNetCore.Components.Routing",
-            "@using Microsoft.AspNetCore.Components.Web",
-            "@using Microsoft.JSInterop",
-            "@using MudBlazor"
-        ];
+        private const string DefaultImports = @"@using System.ComponentModel.DataAnnotations
+@using System.Linq
+@using System.Net.Http
+@using System.Net.Http.Json
+@using Microsoft.AspNetCore.Components.Forms
+@using Microsoft.AspNetCore.Components.Routing
+@using Microsoft.AspNetCore.Components.Web
+@using Microsoft.JSInterop
+@using MudBlazor
+";
+
+        private const string MudBlazorServices = @"
+<MudDialogProvider FullWidth=""true"" MaxWidth=""MaxWidth.ExtraSmall"" />
+<MudSnackbarProvider/>
+
+";
 
         // Creating the initial compilation + reading references is on the order of 250ms without caching
         // so making sure it doesn't happen for each run.
-        private static CSharpCompilation _baseCompilation;
-        private static CSharpParseOptions _cSharpParseOptions;
-
-        private int _lastCodeHash;
-        private CompileToAssemblyResult _cachedResult;
+        private static CSharpCompilation baseCompilation;
+        private static CSharpParseOptions cSharpParseOptions;
 
         private readonly RazorProjectFileSystem fileSystem = new VirtualRazorProjectFileSystem();
-        private readonly RazorConfiguration configuration = new(
+        private readonly RazorConfiguration configuration = RazorConfiguration.Create(
             RazorLanguageVersion.Latest,
-            ConfigurationName: "Blazor",
-            Extensions: ImmutableArray<RazorExtension>.Empty);
+            configurationName: "Blazor",
+            extensions: Array.Empty<RazorExtension>());
 
-        private RazorProjectEngine _declarationProjectEngine;
-
-        public static unsafe Task InitAsync()
+        public static async Task InitAsync(HttpClient httpClient)
         {
-            if (_baseCompilation != null) return Task.CompletedTask;
-
             var basicReferenceAssemblyRoots = new[]
             {
                 typeof(Console).Assembly, // System.Console
@@ -65,7 +62,6 @@
                 typeof(AssemblyTargetedPatchBandAttribute).Assembly, // System.Private.CoreLib
                 typeof(NavLink).Assembly, // Microsoft.AspNetCore.Components.Web
                 typeof(IQueryable).Assembly, // System.Linq.Expressions
-                typeof(Queryable).Assembly, // System.Linq.Queryable
                 typeof(HttpClientJsonExtensions).Assembly, // System.Net.Http.Json
                 typeof(HttpClient).Assembly, // System.Net.Http
                 typeof(IJSRuntime).Assembly, // Microsoft.JSInterop
@@ -76,30 +72,27 @@
             };
 
             var assemblyNames = basicReferenceAssemblyRoots
-                .SelectMany(assembly => assembly.GetReferencedAssemblies().Concat([assembly.GetName()]))
-                .Select(assemblyName => assemblyName.Name!)
-                .ToHashSet();
+                .SelectMany(assembly => assembly.GetReferencedAssemblies().Concat(new[] { assembly.GetName() }))
+                .Select(x => x.Name)
+                .Distinct()
+                .ToList();
 
-            // netstandard facade is needed for libraries that target netstandard2.0
-            assemblyNames.Add("netstandard");
+            var assemblyStreams = await GetStreamFromHttpAsync(httpClient, assemblyNames);
 
-            var loadedByName = AppDomain.CurrentDomain.GetAssemblies()
-                .Where(a => !a.IsDynamic && a.GetName().Name != null)
-                .ToDictionary(a => a.GetName().Name!, StringComparer.OrdinalIgnoreCase);
+            var allReferenceAssemblies = assemblyStreams.ToDictionary(a => a.Key, a => MetadataReference.CreateFromStream(a.Value));
 
-            var references = new List<MetadataReference>();
-            foreach (var name in assemblyNames)
-            {
-                if (!loadedByName.TryGetValue(name, out var assembly)) continue;
-                if (!assembly.TryGetRawMetadata(out byte* blob, out int length)) continue;
-                var moduleMetadata = ModuleMetadata.CreateFromMetadata((IntPtr)blob, length);
-                references.Add(AssemblyMetadata.Create(moduleMetadata).GetReference());
-            }
+            var basicReferenceAssemblies = allReferenceAssemblies
+                .Where(a => basicReferenceAssemblyRoots
+                    .Select(x => x.GetName().Name)
+                    .Union(basicReferenceAssemblyRoots.SelectMany(y => y.GetReferencedAssemblies().Select(z => z.Name)))
+                    .Any(n => n == a.Key))
+                .Select(a => a.Value)
+                .ToList();
 
-            _baseCompilation = CSharpCompilation.Create(
+            baseCompilation = CSharpCompilation.Create(
                 DefaultRootNamespace,
                 Array.Empty<SyntaxTree>(),
-                references,
+                basicReferenceAssemblies,
                 new CSharpCompilationOptions(
                     OutputKind.DynamicallyLinkedLibrary,
                     optimizationLevel: OptimizationLevel.Release,
@@ -111,21 +104,16 @@
                         new KeyValuePair<string, ReportDiagnostic>("CS1702", ReportDiagnostic.Suppress),
                     }));
 
-            _cSharpParseOptions = new CSharpParseOptions(LanguageVersion.Preview);
-            return Task.CompletedTask;
+            cSharpParseOptions = new CSharpParseOptions(LanguageVersion.Preview);
         }
 
         public async Task<CompileToAssemblyResult> CompileToAssemblyAsync(
             ICollection<CodeFile> codeFiles,
             Func<string, Task> updateStatusFunc) // TODO: try convert to event
         {
-            ArgumentNullException.ThrowIfNull(codeFiles);
-
-            var codeHash = ComputeCodeHash(codeFiles);
-            if (_cachedResult != null && _lastCodeHash == codeHash)
+            if (codeFiles == null)
             {
-                _cachedResult.IsFromCache = true;
-                return _cachedResult;
+                throw new ArgumentNullException(nameof(codeFiles));
             }
 
             var cSharpResults = await this.CompileToCSharpAsync(codeFiles, updateStatusFunc);
@@ -133,47 +121,26 @@
             await (updateStatusFunc?.Invoke("Compiling Assembly") ?? Task.CompletedTask);
             var result = CompileToAssembly(cSharpResults);
 
-            _lastCodeHash = codeHash;
-            _cachedResult = result;
-
             return result;
         }
 
-        private static int ComputeCodeHash(ICollection<CodeFile> codeFiles)
+        private static async Task<IDictionary<string, Stream>> GetStreamFromHttpAsync(
+            HttpClient httpClient,
+            IEnumerable<string> assemblyNames)
         {
-            var hash = new HashCode();
-            foreach (var file in codeFiles)
-            {
-                hash.Add(file.Path);
-                hash.Add(file.Content);
-            }
-            return hash.ToHashCode();
-        }
+            var streams = new ConcurrentDictionary<string, Stream>();
 
-        // Compiles to a Roslyn compilation reference without emitting a PE image.
-        // Used for the declaration (phase 1) pass where we only need component type info.
-        private static (CompileToCSharpResult error, MetadataReference metadataRef) CompileToMetadataReference(
-            IReadOnlyList<CompileToCSharpResult> cSharpResults)
-        {
-            if (cSharpResults.Any(r => r.Diagnostics.Any(d => d.Severity == DiagnosticSeverity.Error)))
-            {
-                return (new CompileToCSharpResult { Diagnostics = cSharpResults.SelectMany(r => r.Diagnostics).ToList() }, null);
-            }
+            await Task.WhenAll(
+                assemblyNames.Select(async assemblyName =>
+                {
+                    var result = await httpClient.GetAsync($"/_framework/{assemblyName}.dll");
 
-            var syntaxTrees = new SyntaxTree[cSharpResults.Count];
-            for (var i = 0; i < cSharpResults.Count; i++)
-            {
-                syntaxTrees[i] = CSharpSyntaxTree.ParseText(cSharpResults[i].Code, _cSharpParseOptions, cSharpResults[i].FilePath);
-            }
+                    result.EnsureSuccessStatusCode();
 
-            var compilation = _baseCompilation.AddSyntaxTrees(syntaxTrees);
-            var diagnostics = compilation.GetDiagnostics().Where(d => d.Severity > DiagnosticSeverity.Info).ToList();
-            if (diagnostics.Any(d => d.Severity == DiagnosticSeverity.Error))
-            {
-                return (new CompileToCSharpResult { Diagnostics = diagnostics.Select(CompilationDiagnostic.FromCSharpDiagnostic).ToList() }, null);
-            }
+                    streams.TryAdd(assemblyName, await result.Content.ReadAsStreamAsync());
+                }));
 
-            return (null, compilation.ToMetadataReference());
+            return streams;
         }
 
         private static CompileToAssemblyResult CompileToAssembly(IReadOnlyList<CompileToCSharpResult> cSharpResults)
@@ -187,10 +154,10 @@
             for (var i = 0; i < cSharpResults.Count; i++)
             {
                 var cSharpResult = cSharpResults[i];
-                syntaxTrees[i] = CSharpSyntaxTree.ParseText(cSharpResult.Code, _cSharpParseOptions, cSharpResult.FilePath);
+                syntaxTrees[i] = CSharpSyntaxTree.ParseText(cSharpResult.Code, cSharpParseOptions, cSharpResult.FilePath);
             }
 
-            var finalCompilation = _baseCompilation.AddSyntaxTrees(syntaxTrees);
+            var finalCompilation = baseCompilation.AddSyntaxTrees(syntaxTrees);
 
             var compilationDiagnostics = finalCompilation.GetDiagnostics().Where(d => d.Severity > DiagnosticSeverity.Info);
 
@@ -205,7 +172,7 @@
 
             if (result.Diagnostics.All(x => x.Severity != DiagnosticSeverity.Error))
             {
-                using var peStream = new MemoryStream(capacity: 512 * 1024);
+                using var peStream = new MemoryStream();
                 finalCompilation.Emit(peStream);
 
                 result.AssemblyBytes = peStream.ToArray();
@@ -214,7 +181,7 @@
             return result;
         }
 
-        private static VirtualProjectItem CreateRazorProjectItem(string fileName, string fileContent)
+        private static RazorProjectItem CreateRazorProjectItem(string fileName, string fileContent)
         {
             var fullPath = WorkingDirectory + fileName;
 
@@ -225,10 +192,7 @@
                 filePath = '/' + filePath;
             }
 
-            if (fileContent.Contains('\r'))
-            {
-                fileContent = fileContent.Replace("\r", string.Empty);
-            }
+            fileContent = fileContent.Replace("\r", string.Empty);
 
             return new VirtualProjectItem(
                 WorkingDirectory,
@@ -244,8 +208,7 @@
             Func<string, Task> updateStatusFunc)
         {
             // The first phase won't include any metadata references for component discovery. This mirrors what the build does.
-            _declarationProjectEngine ??= this.CreateRazorProjectEngine(Array.Empty<MetadataReference>());
-            var projectEngine = _declarationProjectEngine;
+            var projectEngine = this.CreateRazorProjectEngine(Array.Empty<MetadataReference>());
 
             // Result of generating declarations
             var declarations = new CompileToCSharpResult[codeFiles.Count];
@@ -254,7 +217,9 @@
             {
                 if (codeFile.Type == CodeFileType.Razor)
                 {
-                    var projectItem = CreateRazorProjectItem(codeFile.Path, codeFile.Content);
+                    var fileContent = index == 0 ? MudBlazorServices : string.Empty;
+                    fileContent += codeFile.Content;
+                    var projectItem = CreateRazorProjectItem(codeFile.Path, fileContent);
 
                     var codeDocument = projectEngine.ProcessDeclarationOnly(projectItem);
                     var cSharpDocument = codeDocument.GetCSharpDocument();
@@ -280,16 +245,16 @@
                 index++;
             }
 
-            // Result of doing 'temp' compilation (no emit needed — only used as a metadata reference)
-            var (tempErrors, tempRef) = CompileToMetadataReference(declarations);
-            if (tempErrors != null)
+            // Result of doing 'temp' compilation
+            var tempAssembly = CompileToAssembly(declarations);
+            if (tempAssembly.Diagnostics.Any(d => d.Severity == DiagnosticSeverity.Error))
             {
-                return [tempErrors];
+                return new[] { new CompileToCSharpResult { Diagnostics = tempAssembly.Diagnostics } };
             }
 
             // Add the 'temp' compilation as a metadata reference
-            var references = new List<MetadataReference>(_baseCompilation.References) { tempRef };
-            projectEngine = CreateRazorProjectEngine(references);
+            var references = new List<MetadataReference>(baseCompilation.References) { tempAssembly.Compilation.ToMetadataReference() };
+            projectEngine = this.CreateRazorProjectEngine(references);
 
             await (updateStatusFunc?.Invoke("Preparing Project") ?? Task.CompletedTask);
 
@@ -322,16 +287,16 @@
         }
 
         private RazorProjectEngine CreateRazorProjectEngine(IReadOnlyList<MetadataReference> references) =>
-            RazorProjectEngine.Create(configuration, fileSystem, builder =>
+            RazorProjectEngine.Create(this.configuration, this.fileSystem, b =>
             {
-                builder.SetRootNamespace(DefaultRootNamespace);
-                builder.AddDefaultImports(DefaultImports);
+                b.SetRootNamespace(DefaultRootNamespace);
+                b.AddDefaultImports(DefaultImports);
 
                 // Features that use Roslyn are mandatory for components
-                CompilerFeatures.Register(builder);
+                CompilerFeatures.Register(b);
 
-                builder.Features.Add(new CompilationTagHelperFeature());
-                builder.Features.Add(new DefaultMetadataReferenceFeature { References = references });
+                b.Features.Add(new CompilationTagHelperFeature());
+                b.Features.Add(new DefaultMetadataReferenceFeature { References = references });
             });
     }
 }

@@ -1,8 +1,7 @@
-namespace TryMudBlazor.Client.Services.UserPreferences;
+﻿namespace TryMudBlazor.Client.Services.UserPreferences;
 
-using System.Text.Json;
 using System.Threading.Tasks;
-using Microsoft.JSInterop;
+using Blazored.LocalStorage;
 
 public interface IUserPreferencesService
 {
@@ -21,38 +20,21 @@ public interface IUserPreferencesService
 
 public class UserPreferencesService : IUserPreferencesService
 {
-    private readonly IJSRuntime _jsRuntime;
+    private readonly ILocalStorageService _localStorage;
     private const string Key = "userPreferences";
 
-    public UserPreferencesService(IJSRuntime jsRuntime)
+    public UserPreferencesService(ILocalStorageService localStorage)
     {
-        _jsRuntime = jsRuntime;
+        _localStorage = localStorage;
     }
 
     public async Task SaveUserPreferences(UserPreferences userPreferences)
     {
-        // Default serializer options keep the PascalCase property names that editor/main.js reads directly.
-        var json = JsonSerializer.Serialize(userPreferences);
-
-        await _jsRuntime.InvokeVoidAsync("localStorage.setItem", Key, json);
+        await _localStorage.SetItemAsync(Key, userPreferences);
     }
 
     public async Task<UserPreferences> LoadUserPreferences()
     {
-        var json = await _jsRuntime.InvokeAsync<string>("localStorage.getItem", Key);
-        if (string.IsNullOrWhiteSpace(json))
-        {
-            return null;
-        }
-
-        try
-        {
-            return JsonSerializer.Deserialize<UserPreferences>(json);
-        }
-        catch (JsonException)
-        {
-            // Ignore preferences that can no longer be read and fall back to the defaults.
-            return null;
-        }
+        return await _localStorage.GetItemAsync<UserPreferences>(Key);
     }
 }

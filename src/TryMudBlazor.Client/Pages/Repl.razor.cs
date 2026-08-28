@@ -4,7 +4,6 @@
     using System.Collections.Generic;
     using System.IO;
     using System.Linq;
-    using System.Reflection;
     using System.Threading.Tasks;
     using Microsoft.AspNetCore.Components;
     using Microsoft.CodeAnalysis;
@@ -19,6 +18,7 @@
     {
         [Inject] private LayoutService LayoutService { get; set; }
 
+        private const string MainComponentCodePrefix = "@page \"/__main\"\n";
         private const string MainUserPagePath = "/__main";
 
         private DotNetObjectReference<Repl> dotNetInstance;
@@ -38,7 +38,7 @@
         public IJSInProcessRuntime JsRuntime { get; set; }
 
         [Inject]
-        public NavigationManager NavigationManager { get; set; }
+        public IJSUnmarshalledRuntime UnmarshalledJsRuntime { get; set; }
 
         [Parameter]
         public string SnippetId { get; set; }
@@ -83,12 +83,6 @@
                 return $"v{v.Major}.{v.Minor}.{v.Build}";
             }
         }
-
-        // The SDK's built-in Source Link appends "+{commit sha}" to the informational version.
-        // It's absent when building without a git repository, in which case we hide the link.
-        private static string CommitSha { get; } = Assembly.GetExecutingAssembly()
-            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()
-            ?.InformationalVersion.Split('+') is [_, { Length: 40 } sha] ? sha : null;
 
         [JSInvokable]
         public async Task TriggerCompileAsync()
@@ -169,12 +163,21 @@
             this.Loading = true;
             this.LoaderText = "Processing";
 
-            await Task.Yield();
+            await Task.Delay(10); // Ensure rendering has time to be called
 
             CompileToAssemblyResult compilationResult = null;
+            CodeFile mainComponent = null;
+            string originalMainComponentContent = null;
             try
             {
                 this.UpdateActiveCodeFileContent();
+
+                // Add the necessary main component code prefix and store the original content so we can revert right after compilation.
+                if (this.CodeFiles.TryGetValue(CoreConstants.MainComponentFilePath, out mainComponent))
+                {
+                    originalMainComponentContent = mainComponent.Content;
+                    mainComponent.Content = MainComponentCodePrefix + originalMainComponentContent.Replace(MainComponentCodePrefix, "");
+                }
 
                 compilationResult = await this.CompilationService.CompileToAssemblyAsync(
                     this.CodeFiles.Values,
@@ -190,13 +193,21 @@
             }
             finally
             {
+                if (mainComponent != null)
+                {
+                    mainComponent.Content = originalMainComponentContent;
+                }
+
                 this.Loading = false;
             }
 
             if (compilationResult?.AssemblyBytes?.Length > 0)
             {
-                this.JsRuntime.InvokeVoid(Try.CodeExecution.UpdateUserComponentsDll, compilationResult.AssemblyBytes);
-                this.JsRuntime.InvokeVoid(Try.CodeExecution.HotReloadIframe, "user-page-window", MainUserPagePath);
+                // Make sure the DLL is updated before reloading the user page
+                await this.JsRuntime.InvokeVoidAsync(Try.CodeExecution.UpdateUserComponentsDLL, compilationResult.AssemblyBytes);
+
+                // TODO: Add error page in iframe
+                this.JsRuntime.InvokeVoid(Try.ReloadIframe, "user-page-window", MainUserPagePath);
             }
         }
 
@@ -260,28 +271,20 @@
             this.activeCodeFile.Content = this.CodeEditorComponent.GetCode();
         }
 
-        private async Task UpdateLoaderTextAsync(string loaderText)
+        private Task UpdateLoaderTextAsync(string loaderText)
         {
             this.LoaderText = loaderText;
 
             this.StateHasChanged();
 
-            await Task.Yield();
+            return Task.Delay(10); // Ensure rendering has time to be called
         }
 
-        private async Task UpdateTheme()
+        private async void UpdateTheme()
         {
             await LayoutService.ToggleDarkMode();
             string theme = LayoutService.IsDarkMode ? "vs-dark" : "default";
-            await JsRuntime.InvokeVoidAsync(Try.Editor.SetTheme, theme);
-            // LayoutService calls StateHasChanged, we need the updated <style> tags for updateIframeTheme to work
-            await Task.Yield();
-            await JsRuntime.InvokeVoidAsync("updateIframeTheme");
-        }
-
-        private void ClearCache()
-        {
-            NavigationManager.NavigateTo(NavigationManager.BaseUri, forceLoad: true);
+            this.JsRuntime.InvokeVoid(Try.Editor.SetTheme, theme);
         }
     }
 }

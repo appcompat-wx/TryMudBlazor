@@ -19,11 +19,11 @@
         {
             get
             {
-                if (!type.HasValue)
+                if (!this.type.HasValue)
                 {
-                    var extension = System.IO.Path.GetExtension(Path);
+                    var extension = System.IO.Path.GetExtension(this.Path);
 
-                    type = extension switch
+                    this.type = extension switch
                     {
                         RazorFileExtension => CodeFileType.Razor,
                         CsharpFileExtension => CodeFileType.CSharp,
@@ -31,7 +31,7 @@
                     };
                 }
 
-                return type.Value;
+                return this.type.Value;
             }
         }
     }

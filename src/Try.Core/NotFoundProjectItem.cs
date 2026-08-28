@@ -8,8 +8,8 @@
     {
         public NotFoundProjectItem(string basePath, string path)
         {
-            BasePath = basePath;
-            FilePath = path;
+            this.BasePath = basePath;
+            this.FilePath = path;
         }
 
         public override string BasePath { get; }
